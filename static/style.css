@@ -121,6 +121,9 @@ p { margin: 10px 0; }
   text-decoration: none;
   background: var(--blue);
   border-radius: 5px;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
   font-weight: 600;
 }
 .action-link:hover { background: var(--blue-dark); }
@@ -181,6 +184,12 @@ p { margin: 10px 0; }
 }
 .data-table tbody tr:nth-child(even) { background: #fafbf9; }
 .data-table tbody tr:hover { background: #eef3ef; }
+.table-scroll { overflow-x: auto; margin: 14px 0; }
+.comparison-table { min-width: 1180px; }
+.comparison-table th, .comparison-table td { white-space: nowrap; }
+.comparison-table tbody th { min-width: 240px; white-space: normal; }
+.table-status { display: block; margin-top: 4px; color: var(--muted); font-weight: 400; }
+details > summary { cursor: pointer; font-weight: 650; }
 form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 14px 0; }
 label { display: grid; gap: 5px; color: #354249; font-size: 14px; font-weight: 600; }
 input, select, button {

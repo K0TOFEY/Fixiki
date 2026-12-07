@@ -194,18 +194,14 @@ def test_shewhart_chart_caps_y_axis_at_sixty_percent():
     assert '"range":[0,0.6]' in chart
 
 
-def test_sensor_health_page_shows_control_limits_and_zone_list():
+def test_when_where_page_omits_missing_control_chart_and_table():
     page = dashboard.app.test_client().get("/time").get_data(as_text=True)
     assert "Количество брака и замеров по неделям" in page
-    assert "Количество брака: %{y:.0f}".encode("unicode_escape").decode("ascii") in page
-    assert "Количество замеров: %{y:.0f}".encode("unicode_escape").decode("ascii") in page
-    assert "Контрольная карта пропусков" in page
-    assert "Обычная доля пропусков" in page
-    assert "Жёлтая граница" in page
-    assert "Красная граница" in page
+    assert "Датчик × неделя" in page
+    assert "Контрольная карта пропусков" not in page
+    assert "Обычная доля пропусков" not in page
     assert "Связь количества пропусков и брака" not in page
     assert "Корреляция Спирмена" not in page
-    assert "σ = √(p × (1 − p) / 50)" in page
 
 
 def test_missing_defect_correlation_finds_weekly_positive_and_negative_links():
@@ -358,7 +354,7 @@ def test_sensor_health_summary_excludes_sensors_without_recent_missing_values():
     assert result["Датчик"].tolist() == ["has_missing"]
 
 
-def test_time_page_explains_when_no_recent_missing_values():
+def test_time_page_omits_missing_control_chart_when_there_are_no_missing_values():
     original_data = dashboard.STATE["data"]
     data = original_data.copy()
     data["clean"] = data["clean"].copy()
@@ -369,7 +365,7 @@ def test_time_page_explains_when_no_recent_missing_values():
     finally:
         dashboard.STATE["data"] = original_data
 
-    assert "В последних 50 замерах пропусков не обнаружено." in page
+    assert "Контрольная карта пропусков" not in page
 
 
 def test_selected_dates_are_kept_for_analysis_pages(monkeypatch):
@@ -448,8 +444,11 @@ def test_testing_page_compares_boosting_models_on_the_same_held_out_metrics():
     assert "Текущая модель — логистическая регрессия" in page
     assert "последних 20%" in page
     assert "максимальная точность при полноте брака не ниже 50%" in page
+    assert '<table class="data-table comparison-table">' in page
+    assert "ROC-AUC" in page
+    assert "Найдено / брак" in page
     assert comparison["available"]
-    assert len(comparison["models"]) == 5
+    assert len(comparison["models"]) == 2
     for model in comparison["models"]:
         assert model["available"]
         assert model["threshold_selection"]["count"] == comparison["split"] - comparison["fit_end"]
@@ -460,20 +459,60 @@ def test_testing_page_compares_boosting_models_on_the_same_held_out_metrics():
             "accuracy", "balanced_accuracy", "recall", "precision", "f1",
             "false_alarm", "missed_defect", "found_defect",
         }
-    undersampled = comparison["models"][2]
-    assert undersampled["name"] == "Random Forest с уменьшением класса годных"
-    assert undersampled["temporal_cv_folds"]
-    assert undersampled["threshold_selection"]["precision"] >= undersampled["minimum_precision"]
-    assert undersampled["metrics"]["precision"] < undersampled["minimum_precision"]
-    assert "На последних 20% точность ниже целевого уровня" in page
-    cost_sensitive = comparison["models"][3]
-    assert cost_sensitive["name"] == "Cost-sensitive логистическая регрессия"
-    assert cost_sensitive["threshold_selection"]["precision"] >= cost_sensitive["minimum_precision"]
-    precision_policy = comparison["models"][4]
-    assert "точность от 20%" in precision_policy["name"]
-    assert precision_policy["threshold_selection"]["precision"] >= precision_policy["minimum_precision"]
-    assert precision_policy["metrics"]["precision"] >= 0.10
-    assert precision_policy["metrics"]["f1"] > dashboard.STATE["data"]["model"]["metrics"]["f1"]
+
+
+def test_testing_page_renders_model_metrics_in_one_table(monkeypatch):
+    data = dashboard.STATE["data"]
+    monkeypatch.setitem(data, "model_comparison", None)
+    model = {
+        "name": "Проверочная модель",
+        "available": True,
+        "auc": 0.8,
+        "threshold": 0.5,
+        "threshold_selection": {
+            "threshold": 0.5,
+            "recall": 0.6,
+            "precision": 0.7,
+            "false_alarms": 2,
+        },
+        "metrics": {
+            "accuracy": 0.8,
+            "balanced_accuracy": 0.75,
+            "recall": 0.6,
+            "precision": 0.7,
+            "f1": 0.65,
+            "found_defect": 6,
+            "defects": 10,
+            "missed_defect": 4,
+            "false_alarm": 2,
+            "false_alarm_rate": 0.1,
+        },
+        "default_metrics": {
+            "found_defect": 5,
+            "missed_defect": 5,
+            "false_alarm": 1,
+        },
+        "default_threshold": 0.5,
+    }
+    monkeypatch.setattr(
+        dashboard.functions,
+        "make_model_comparison",
+        lambda *args: {"available": True, "models": [model]},
+    )
+
+    page = dashboard.app.test_client().get("/testing").get_data(as_text=True)
+
+    assert '<table class="data-table comparison-table">' in page
+    assert "Текущая модель — логистическая регрессия" in page
+    assert "Проверочная модель" in page
+    assert "6 / 10" in page
+
+
+def test_automl_route_and_navigation_are_removed():
+    client = dashboard.app.test_client()
+
+    assert client.get("/automl").status_code == 404
+    assert ">AutoML</a>" not in client.get("/").get_data(as_text=True)
 
 
 def test_model_threshold_maximizes_precision_subject_to_minimum_recall():

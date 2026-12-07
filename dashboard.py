@@ -478,23 +478,14 @@ def limits_page():
 
 @app.route("/time")
 def time_page():
-    """Показывает недельную связь брака с пропусками и здоровье передачи."""
+    """Показывает недельные количества брака и тепловую карту датчиков."""
     data = current_data()
     if not data:
         return render_template("time.html", message=STATE["message"])
     weekly, heat = charts.when_where_charts(data)
-    health = sensor_health_summary(data)
-    health_display = health.copy()
-    for column in ["Обычная доля пропусков", "Жёлтая граница", "Красная граница",
-                   "Пропуски за последние 50"]:
-        health_display[column] = health_display[column].map(lambda value: f"{value:.2%}")
     return render_template("time.html", data=data,
-                           charts=[weekly, heat,
-                                   charts.health_chart(health) if not health.empty else ""],
+                           charts=[weekly, heat],
                            table=table_html(data["weekly"]),
-                           health=zone_table_html(health_display) if not health.empty else "",
-                           health_empty=health.empty,
-                           window=min(HEALTH_WINDOW, len(data["bad"])),
                            message=STATE["message"])
 
 
@@ -666,7 +657,16 @@ def testing_page():
             data["clean"], data["bad"], data["split"], data["model_features"]
         )
         data["model_comparison"] = comparison
+    comparison_rows = []
+    if data["model"]["available"]:
+        comparison_rows.append({
+            **data["model"],
+            "name": "Текущая модель — логистическая регрессия",
+            "threshold": data["model"]["threshold_selection"]["threshold"],
+        })
+    comparison_rows.extend(comparison.get("models", []))
     return render_template("testing.html", data=data, comparison=comparison,
+                           comparison_rows=comparison_rows,
                            message=STATE["message"])
 
 

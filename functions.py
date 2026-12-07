@@ -1,5 +1,11 @@
 """Расчёты и чтение данных для Flask-дашборда."""
 
+import importlib.util
+import logging
+import socket
+import subprocess
+import tempfile
+
 import numpy as np
 import pandas as pd
 from scipy.stats import binom, mannwhitneyu, spearmanr
@@ -16,6 +22,7 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
 
@@ -51,6 +58,7 @@ MIN_TARGET_RECALL = 0.50  # На валидации нужно находить 
 MODEL_BOOTSTRAPS = 500  # Повторы для интервала ROC-AUC.
 MODEL_LOW = 0.005  # Нижний квантиль обрезки признаков.
 MODEL_HIGH = 0.995  # Верхний квантиль обрезки признаков.
+logger = logging.getLogger(__name__)
 RECENT_COUNT = 20  # Размер окна актуальных измерений.
 SIGNAL_WINDOW = 20  # Окно раннего сигнала по доле брака.
 RULE_N = 5  # Сколько браков нужно для правила N из M.
@@ -358,7 +366,7 @@ def rolling_auc(sensors, bad, names, split):
 
 
 def precision_at_minimum_recall_threshold(targets, scores):
-    """Maximize validation precision while keeping defect recall at least 50%."""
+    """Максимальная точность при полноте брака 50%"""
     targets = np.asarray(targets)
     scores = np.asarray(scores)
     if (
@@ -624,60 +632,278 @@ def make_model_comparison(clean, bad, split, names=None):
             "auc": roc_auc_score(test_bad, test_scores),
         })
 
-    fold_edges = np.linspace(int(len(bad) * 0.30), fit_end, 4, dtype=int)
-    temporal_folds = list(zip(fold_edges[:-1], fold_edges[1:]))
-    forest_candidates = []
-    for ratio in MODEL_UNDERSAMPLE_RATIOS:
-        for min_leaf in MODEL_UNDERSAMPLE_LEAVES:
-            fold_scores = []
-            for fold_index, (fold_start, fold_end) in enumerate(temporal_folds):
-                fold_bad = bad[fold_start:fold_end]
-                if len(np.unique(fold_bad)) != 2 or len(np.unique(bad[:fold_start])) != 2:
-                    continue
-                fold_train = clean[names].iloc[:fold_start]
-                fold_low = fold_train.quantile(MODEL_LOW)
-                fold_high = fold_train.quantile(MODEL_HIGH)
-                fold_medians = fold_train.clip(
-                    lower=fold_low, upper=fold_high, axis="columns"
-                ).median().fillna(0)
-                fold_values = clean[names].iloc[:fold_end].clip(
-                    lower=fold_low, upper=fold_high, axis="columns"
-                ).fillna(fold_medians)
-                fold_model = fit_undersampled_forest(
-                    fold_values, bad, fold_start, ratio, min_leaf,
-                    2026 + fold_index,
-                )
-                fold_probabilities = fold_model.predict_proba(
-                    fold_values.iloc[fold_start:fold_end]
-                )[:, 1]
-                fold_scores.append(average_precision_score(fold_bad, fold_probabilities))
-            if fold_scores:
-                forest_candidates.append(
-                    (float(np.mean(fold_scores)), ratio, min_leaf, fold_scores)
-                )
+    return {"available": True, "fit_end": fit_end, "split": split, "models": results}
 
-    if forest_candidates:
-        cv_ap, ratio, min_leaf, fold_scores = max(
-            forest_candidates, key=lambda row: (row[0], -row[1], -row[2])
+
+def _automl_autogluon(train, train_bad, validation, test):
+    from autogluon.tabular import TabularPredictor
+
+    with tempfile.TemporaryDirectory(prefix="fixiki-autogluon-") as path:
+        train_data = train.copy()
+        train_data["label"] = train_bad
+        predictor = TabularPredictor(
+            label="label",
+            problem_type="binary",
+            eval_metric="roc_auc",
+            path=path,
+            verbosity=0,
         )
-        forest = fit_undersampled_forest(
-            values, bad, fit_end, ratio, min_leaf, RANDOM_SEED
+        fit_options = {}
+        if importlib.util.find_spec("torch") is None:
+            fit_options["excluded_model_types"] = ["NN_TORCH", "FASTAI"]
+        predictor.fit(
+            train_data,
+            time_limit=30,
+            presets="medium_quality",
+            num_cpus=1,
+            num_gpus=0,
+            **fit_options,
         )
-        validation_scores = forest.predict_proba(values.iloc[fit_end:split])[:, 1]
+        validation_scores = predictor.predict_proba(validation)[1].to_numpy()
+        test_scores = predictor.predict_proba(test)[1].to_numpy()
+    return validation_scores, test_scores
+
+
+def _automl_pycaret(train, train_bad, validation, test):
+    from pandas.io.formats.style import Styler
+
+    if not hasattr(Styler, "applymap") and hasattr(Styler, "map"):
+        # PyCaret 3 uses the Styler method removed in pandas 3.
+        setattr(Styler, "applymap", Styler.map)
+
+    import sklearn.utils
+
+    if not hasattr(sklearn.utils, "_print_elapsed_time"):
+        from sklearn.utils._user_interface import _print_elapsed_time
+
+        # PyCaret 3 imports this helper from its old sklearn.utils namespace.
+        setattr(sklearn.utils, "_print_elapsed_time", _print_elapsed_time)
+
+    from pycaret.classification import compare_models, setup
+
+    train_data = train.copy()
+    train_data["label"] = train_bad
+    setup(
+        data=train_data,
+        target="label",
+        session_id=RANDOM_SEED,
+        fold_strategy="timeseries",
+        fold=3,
+        data_split_shuffle=False,
+        data_split_stratify=False,
+        fold_shuffle=False,
+        n_jobs=1,
+        html=False,
+        verbose=False,
+        memory=False,
+    )
+    model = compare_models(sort="AUC", n_select=1, budget_time=1, verbose=False)
+    return (
+        model.predict_proba(validation)[:, 1],
+        model.predict_proba(test)[:, 1],
+    )
+
+
+def _automl_mljar(train, train_bad, validation, test):
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    from supervised.automl import AutoML
+
+    with tempfile.TemporaryDirectory(prefix="fixiki-mljar-") as path:
+        automl = AutoML(
+            mode="Perform",
+            total_time_limit=30,
+            algorithms="auto",
+            eval_metric="auc",
+            results_path=path,
+            validation_strategy={
+                "validation_type": "kfold",
+                "k_folds": 3,
+                "shuffle": False,
+            },
+            golden_features=False,
+            features_selection=False,
+            train_ensemble=True,
+        )
+        automl.fit(train, train_bad)
+        validation_scores = automl.predict_proba(validation)[:, 1]
+        test_scores = automl.predict_proba(test)[:, 1]
+    return validation_scores, test_scores
+
+
+def _automl_h2o(train, train_bad, validation, test):
+    import h2o
+    from h2o.automl import H2OAutoML
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    try:
+        h2o.init(
+            ip="127.0.0.1",
+            port=port,
+            nthreads=1,
+            max_mem_size="2G",
+            verbose=False,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(
+            "Для H2O AutoML требуется установленная Java (JRE или JDK)."
+        ) from error
+    try:
+        train_data = h2o.H2OFrame(train)
+        train_data["label"] = h2o.H2OFrame(pd.DataFrame({"label": train_bad}))[
+            "label"
+        ].asfactor()
+        validation_data = h2o.H2OFrame(validation)
+        test_data = h2o.H2OFrame(test)
+        automl = H2OAutoML(
+            max_runtime_secs=30,
+            seed=RANDOM_SEED,
+            sort_metric="AUC",
+            nfolds=3,
+            verbosity="warn",
+        )
+        automl.train(x=list(train.columns), y="label", training_frame=train_data)
+        validation_scores = automl.leader.predict(validation_data)["p1"].as_data_frame().iloc[:, 0].to_numpy()
+        test_scores = automl.leader.predict(test_data)["p1"].as_data_frame().iloc[:, 0].to_numpy()
+    finally:
+        h2o.shutdown(prompt=False)
+    return validation_scores, test_scores
+
+
+def _automl_flaml(train, train_bad, validation, test):
+    from flaml import AutoML
+
+    automl = AutoML()
+    automl.fit(
+        X_train=train,
+        y_train=train_bad,
+        task="classification",
+        metric="roc_auc",
+        time_budget=30,
+        eval_method="holdout",
+        split_type="time",
+        split_ratio=0.2,
+        n_jobs=1,
+        seed=RANDOM_SEED,
+        verbose=0,
+    )
+    return (
+        automl.predict_proba(validation)[:, 1],
+        automl.predict_proba(test)[:, 1],
+    )
+
+
+def _automl_tpot(train, train_bad, validation, test):
+    from tpot import TPOTClassifier
+
+    automl = TPOTClassifier(
+        generations=None,
+        population_size=20,
+        max_time_mins=0.5,
+        max_eval_time_mins=0.25,
+        scorers=["roc_auc"],
+        cv=TimeSeriesSplit(n_splits=3),
+        n_jobs=1,
+        processes=False,
+        random_state=RANDOM_SEED,
+        verbose=0,
+    )
+    automl.fit(train, train_bad)
+    if not hasattr(automl, "predict_proba"):
+        raise RuntimeError("Выбранный TPOT-пайплайн не поддерживает predict_proba.")
+    return (
+        automl.predict_proba(validation)[:, 1],
+        automl.predict_proba(test)[:, 1],
+    )
+
+
+AUTOML_RUNNERS = [
+    ("AutoGluon", "autogluon", "autogluon.tabular", _automl_autogluon),
+    ("PyCaret", "pycaret", "pycaret", _automl_pycaret),
+    ("MLJAR", "supervised", "mljar-supervised", _automl_mljar),
+    ("H2O AutoML", "h2o", "h2o", _automl_h2o),
+    ("FLAML", "flaml", "flaml", _automl_flaml),
+    ("TPOT", "tpot", "tpot", _automl_tpot),
+]
+
+
+def make_automl_comparison(clean, bad, split, names=None):
+    """Runs optional AutoML packages on the same chronological model splits."""
+    fit_end = int(len(bad) * MODEL_FIT_SHARE)
+    names = names if names is not None else model_sensors(clean, bad, fit_end)
+    if len(names) < MODEL_FEATURE_COUNT or len(np.unique(bad[:fit_end])) != 2:
+        reason = "Недостаточно ключевых датчиков или меток."
+        return {
+            "available": False,
+            "reason": reason,
+            "fit_end": fit_end,
+            "split": split,
+            "models": [
+                {"name": name, "available": False, "reason": reason}
+                for name, _, _, _ in AUTOML_RUNNERS
+            ],
+        }
+    if len(np.unique(bad[fit_end:split])) != 2:
+        reason = "В промежуточных 20% нет обоих классов для выбора порога."
+        return {
+            "available": False,
+            "reason": reason,
+            "fit_end": fit_end,
+            "split": split,
+            "models": [
+                {"name": name, "available": False, "reason": reason}
+                for name, _, _, _ in AUTOML_RUNNERS
+            ],
+        }
+    if len(np.unique(bad[split:])) != 2:
+        reason = "В последних 20% нет обоих классов для проверки."
+        return {
+            "available": False,
+            "reason": reason,
+            "fit_end": fit_end,
+            "split": split,
+            "models": [
+                {"name": name, "available": False, "reason": reason}
+                for name, _, _, _ in AUTOML_RUNNERS
+            ],
+        }
+
+    train = clean[names].iloc[:fit_end].copy()
+    lower = train.quantile(MODEL_LOW)
+    upper = train.quantile(MODEL_HIGH)
+    medians = train.clip(lower=lower, upper=upper, axis="columns").median().fillna(0)
+    values = (
+        clean[names]
+        .clip(lower=lower, upper=upper, axis="columns")
+        .fillna(medians)
+        .reset_index(drop=True)
+    )
+    train = values.iloc[:fit_end].reset_index(drop=True)
+    validation = values.iloc[fit_end:split].reset_index(drop=True)
+    test = values.iloc[split:].reset_index(drop=True)
+    train_bad = bad[:fit_end]
+    validation_bad = bad[fit_end:split]
+    test_bad = bad[split:]
+    results = []
+
+    for name, import_name, package, runner in AUTOML_RUNNERS:
         try:
-            threshold, threshold_selection = precision_constrained_threshold(
-                bad[fit_end:split], validation_scores,
-                MODEL_UNDERSAMPLE_MIN_PRECISION,
+            validation_scores, test_scores = runner(
+                train, train_bad, validation, test
             )
-        except ValueError as error:
-            results.append({
-                "name": "Random Forest с уменьшением класса годных",
-                "available": False,
-                "reason": str(error),
-            })
-        else:
-            test_bad = bad[split:]
-            test_scores = forest.predict_proba(values.iloc[split:])[:, 1]
+            if (
+                len(validation_scores) != len(validation_bad)
+                or len(test_scores) != len(test_bad)
+                or not np.isfinite(validation_scores).all()
+                or not np.isfinite(test_scores).all()
+            ):
+                raise ValueError("Модель вернула некорректные оценки.")
+            threshold, threshold_selection = precision_at_minimum_recall_threshold(
+                validation_bad, validation_scores
+            )
             metrics = classification_metrics(
                 test_bad, (test_scores >= threshold).astype(int)
             )
@@ -686,95 +912,45 @@ def make_model_comparison(clean, bad, split, names=None):
                 test_bad, (test_scores >= 0.5).astype(int)
             )
             results.append({
-                "name": "Random Forest с уменьшением класса годных",
+                "name": name,
                 "available": True,
                 "threshold": threshold,
                 "threshold_selection": threshold_selection,
-                "minimum_precision": MODEL_UNDERSAMPLE_MIN_PRECISION,
-                "settings": (
-                    f"обучающие годные:брак = {ratio}:1; "
-                    f"min_samples_leaf={min_leaf}; деревьев={MODEL_UNDERSAMPLE_TREES}"
-                ),
-                "temporal_cv_average_precision": cv_ap,
-                "temporal_cv_folds": fold_scores,
                 "metrics": metrics,
                 "default_metrics": default_metrics,
                 "default_threshold": 0.5,
                 "auc": roc_auc_score(test_bad, test_scores),
             })
-    else:
-        results.append({
-            "name": "Random Forest с уменьшением класса годных",
-            "available": False,
-            "reason": "Недостаточно временных фрагментов с обоими классами для выбора параметров.",
-        })
+        except ModuleNotFoundError as error:
+            logger.warning("Для AutoML-платформы %s не найден модуль %s.", name, error.name)
+            reason = (
+                f"Пакет {package} не установлен. Установите: pip install {package}."
+                if error.name in {import_name, import_name.split(".")[0]}
+                else f"Не найден модуль {error.name}, необходимый для {name}."
+            )
+            results.append({
+                "name": name,
+                "available": False,
+                "reason": reason,
+            })
+        except Exception as error:
+            logger.exception("AutoML-платформа %s завершилась с ошибкой.", name)
+            results.append({
+                "name": name,
+                "available": False,
+                "reason": f"Не удалось выполнить AutoML: {error}",
+            })
 
-    cost_fitted = fit_logistic(
-        clean, bad, names, fit_end, c=MODEL_COST_LOGISTIC_C,
-        class_weight={0: 1, 1: MODEL_COST_POSITIVE_WEIGHT},
-    )
-    cost_scores, _ = score_logistic(clean, names, cost_fitted)
-    try:
-        threshold, threshold_selection = precision_constrained_threshold(
-            bad[fit_end:split], cost_scores[fit_end:split],
-            MODEL_MIN_VALIDATION_PRECISION,
-        )
-    except ValueError as error:
-        results.append({
-            "name": "Cost-sensitive логистическая регрессия",
-            "available": False,
-            "reason": str(error),
-        })
-    else:
-        test_bad = bad[split:]
-        test_scores = cost_scores[split:]
-        metrics = classification_metrics(
-            test_bad, (test_scores >= threshold).astype(int)
-        )
-        metrics.update({"count": len(test_bad), "defects": int(test_bad.sum())})
-        default_metrics = classification_metrics(
-            test_bad, (test_scores >= 0).astype(int)
-        )
-        results.append({
-            "name": "Cost-sensitive логистическая регрессия",
-            "available": True,
-            "threshold": threshold,
-            "threshold_selection": threshold_selection,
-            "minimum_precision": MODEL_MIN_VALIDATION_PRECISION,
-            "settings": (
-                f"C={MODEL_COST_LOGISTIC_C}; вес брака={MODEL_COST_POSITIVE_WEIGHT}"
-            ),
-            "metrics": metrics,
-            "default_metrics": default_metrics,
-            "default_threshold": 0,
-            "auc": roc_auc_score(test_bad, test_scores),
-        })
-        comparison_threshold, comparison_selection = precision_constrained_threshold(
-            bad[fit_end:split], cost_scores[fit_end:split],
-            MODEL_COST_COMPARISON_PRECISION,
-        )
-        comparison_metrics = classification_metrics(
-            test_bad, (test_scores >= comparison_threshold).astype(int)
-        )
-        comparison_metrics.update({
-            "count": len(test_bad),
-            "defects": int(test_bad.sum()),
-        })
-        results.append({
-            "name": "Cost-sensitive логистическая регрессия · точность от 20%",
-            "available": True,
-            "threshold": comparison_threshold,
-            "threshold_selection": comparison_selection,
-            "minimum_precision": MODEL_COST_COMPARISON_PRECISION,
-            "settings": (
-                f"C={MODEL_COST_LOGISTIC_C}; вес брака={MODEL_COST_POSITIVE_WEIGHT}"
-            ),
-            "metrics": comparison_metrics,
-            "default_metrics": default_metrics,
-            "default_threshold": 0,
-            "auc": roc_auc_score(test_bad, test_scores),
-        })
-    return {"available": True, "fit_end": fit_end, "split": split, "models": results}
+    available = any(model["available"] for model in results)
+    comparison = {
+        "available": available,
+        "fit_end": fit_end,
+        "split": split,
+        "models": results,
+    }
+    if not available:
+        comparison["reason"] = "Ни один AutoML-инструмент не удалось запустить."
+    return comparison
 
 
 def make_cusum_threshold(rate):

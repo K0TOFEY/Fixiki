@@ -82,3 +82,76 @@ def test_model_features_fall_back_when_ranked_features_underperform(
         ("mann", 80),
         ("forest", 80, False),
     ]
+
+
+def test_automl_models_use_shared_time_splits_and_metrics(monkeypatch):
+    bad = np.tile([0, 1], 60)
+    sensors = [f"sensor_{index:03d}" for index in range(10)]
+    clean = pd.DataFrame({
+        **{sensors[0]: bad.astype(float)},
+        **{
+            name: np.arange(len(bad), dtype=float) + index
+            for index, name in enumerate(sensors[1:], start=1)
+        },
+    })
+    calls = []
+
+    def fake_runner(train, train_bad, validation, test):
+        calls.append((len(train), len(train_bad), len(validation), len(test)))
+        return validation[sensors[0]].to_numpy(), test[sensors[0]].to_numpy()
+
+    monkeypatch.setattr(
+        functions,
+        "AUTOML_RUNNERS",
+        [(name, name.lower(), name.lower(), fake_runner) for name in [
+            "AutoGluon", "PyCaret", "MLJAR", "H2O AutoML", "FLAML", "TPOT"
+        ]],
+    )
+
+    result = functions.make_automl_comparison(
+        clean, bad, split=96, names=sensors
+    )
+
+    assert result["available"]
+    assert (result["fit_end"], result["split"]) == (72, 96)
+    assert calls == [(72, 72, 24, 24)] * 6
+    for model in result["models"]:
+        assert model["available"]
+        assert model["threshold_selection"]["count"] == 24
+        assert model["metrics"]["count"] == 24
+        assert model["metrics"]["recall"] == 1
+        assert model["metrics"]["precision"] == 1
+
+
+def test_missing_automl_package_does_not_block_other_tools(monkeypatch):
+    bad = np.tile([0, 1], 60)
+    sensors = [f"sensor_{index:03d}" for index in range(10)]
+    clean = pd.DataFrame({
+        **{sensors[0]: bad.astype(float)},
+        **{name: np.arange(len(bad), dtype=float) for name in sensors[1:]},
+    })
+
+    def missing_package(*args):
+        raise ModuleNotFoundError("No module named 'autogluon'", name="autogluon")
+
+    def working_runner(train, train_bad, validation, test):
+        return validation[sensors[0]].to_numpy(), test[sensors[0]].to_numpy()
+
+    monkeypatch.setattr(
+        functions,
+        "AUTOML_RUNNERS",
+        [
+            ("AutoGluon", "autogluon", "autogluon", missing_package),
+            *[
+                (name, name.lower(), name.lower(), working_runner)
+                for name in ["PyCaret", "MLJAR", "H2O", "FLAML", "TPOT"]
+            ],
+        ],
+    )
+
+    result = functions.make_automl_comparison(clean, bad, split=96, names=sensors)
+
+    assert result["available"]
+    assert result["models"][0]["available"] is False
+    assert "autogluon" in result["models"][0]["reason"]
+    assert all(model["available"] for model in result["models"][1:])

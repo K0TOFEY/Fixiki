@@ -1,0 +1,47 @@
+{% macro render_comparison_table(models) %}
+<div class="table-scroll" role="region" aria-label="Сравнение метрик моделей" tabindex="0">
+  <table class="data-table comparison-table">
+    <thead>
+      <tr>
+        <th scope="col">Модель</th>
+        <th scope="col">ROC-AUC</th>
+        <th scope="col">Порог</th>
+        <th scope="col">Accuracy</th>
+        <th scope="col">Сбалансированная точность</th>
+        <th scope="col">Полнота брака</th>
+        <th scope="col">Точность (precision)</th>
+        <th scope="col">F1</th>
+        <th scope="col">Найдено / брак</th>
+        <th scope="col">Пропущено</th>
+        <th scope="col">Ложные тревоги</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for model in models %}
+      <tr>
+        <th scope="row">
+          {{ model.name }}
+          {% if not model.available %}
+          <span class="table-status">{{ model.reason }}</span>
+          {% endif %}
+        </th>
+        {% if model.available %}
+        <td>{{ "%.3f"|format(model.auc) }}</td>
+        <td>{{ "%.3f"|format(model.threshold) }}</td>
+        <td>{{ "%.2f"|format(model.metrics.accuracy) }}</td>
+        <td>{{ "%.2f"|format(model.metrics.balanced_accuracy) }}</td>
+        <td>{{ "%.2f"|format(model.metrics.recall) }}</td>
+        <td>{{ "%.2f"|format(model.metrics.precision) }}</td>
+        <td>{{ "%.2f"|format(model.metrics.f1) }}</td>
+        <td>{{ model.metrics.found_defect }} / {{ model.metrics.defects }}</td>
+        <td>{{ model.metrics.missed_defect }}</td>
+        <td>{{ model.metrics.false_alarm }}</td>
+        {% else %}
+        {% for _ in range(10) %}<td>—</td>{% endfor %}
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endmacro %}
