@@ -70,9 +70,16 @@ def table_html(frame):
     display_frame = frame.copy()
     numeric_columns = display_frame.select_dtypes(include=["number"]).columns
     display_frame[numeric_columns] = display_frame[numeric_columns].round(2)
-    return display_frame.to_html(index=False, border=0, classes="data-table",
-                                 na_rep="не найдено", escape=True,
-                                 float_format=lambda value: f"{value:.2f}")
+    table = display_frame.to_html(index=False, border=0, classes="data-table",
+                                  na_rep="не найдено", escape=True,
+                                  float_format=lambda value: f"{value:.2f}")
+    return scrollable_table_html(table)
+
+
+def scrollable_table_html(table):
+    """Добавляет прокручиваемой таблице доступную область для мобильного экрана."""
+    return (f'<div class="table-scroll" role="region" aria-label="Таблица данных" '
+            f'tabindex="0">{table}</div>')
 
 
 def zone_table_html(frame, show_zone=True):
@@ -99,9 +106,10 @@ def zone_table_html(frame, show_zone=True):
             else:
                 formatters[column] = lambda value: "" if pd.isna(value) else f"{value:.2f}"
 
-    return (display_frame.style.apply(row_color, axis=1)
-            .format(formatters, na_rep="не найдено", escape="html")
-            .hide(axis="index").to_html(table_attributes='class="data-table"'))
+    table = (display_frame.style.apply(row_color, axis=1)
+             .format(formatters, na_rep="не найдено", escape="html")
+             .hide(axis="index").to_html(table_attributes='class="data-table"'))
+    return scrollable_table_html(table)
 
 
 def selected_dates(data):
@@ -185,90 +193,6 @@ def latest_attention_class(data):
     if "жёлтая" in zones:
         return "zone-yellow"
     return "zone-green"
-
-
-def selected_period(data):
-    """Возвращает выбранный период роста или первый доступный период."""
-    periods = data["late"]["table"]
-    if periods.empty:
-        return None, 0
-    number = request.args.get("period", "0")
-    if request.method == "POST":
-        number = request.form.get("period", "0")
-    try:
-        index = int(number)
-    except ValueError:
-        index = 0
-    index = min(max(index, 0), len(periods) - 1)
-    return periods.iloc[index], index
-
-
-def period_summary(data, period):
-    """Собирает короткое описание периода и самого раннего оперативного сигнала."""
-    start = period["Начало"]
-    end = period["Конец"]
-    times = data["labels"]["datetime"]
-    selected = (times >= start) & (times <= end)
-    count = int(selected.sum())
-    defects = int(data["bad"][selected.to_numpy()].sum())
-    summary = {
-        "start": start,
-        "end": end,
-        "items": count,
-        "defects": defects,
-        "rate": defects / count if count else 0,
-        "baseline": data["ordinary"],
-        "method": None,
-    }
-    signals = [(name, period[name]) for name in ["CUSUM", "5 из 20"]
-               if pd.notna(period[name])]
-    if signals:
-        method, signal_time = min(signals, key=lambda item: item[1])
-        summary["method"] = method
-        summary["signal_time"] = signal_time
-        summary["hours_to_signal"] = max(0, (signal_time - start).total_seconds() / 3600)
-        weekly_time = period["Неделя"]
-        if pd.notna(weekly_time) and weekly_time > signal_time:
-            summary["days_before_weekly"] = (weekly_time - signal_time).total_seconds() / 86400
-    return summary
-
-
-def signal_basis(data, period):
-    """Возвращает основания датчиков для каждого сработавшего способа обнаружения."""
-    methods = ["День", "Неделя", "Месяц", "CUSUM", "5 из 20"]
-    output = []
-    times = data["labels"]["datetime"]
-    for method in methods:
-        date = period[method]
-        if pd.notna(date):
-            index = int(np.searchsorted(times.to_numpy(), np.datetime64(date), side="left"))
-            index = min(index, len(times) - 1)
-            basis = functions.make_attention(data, index)
-            output.append({"name": method, "date": date, "empty": basis.empty,
-                           "table": table_html(basis),
-                           "chart": charts.signal_basis_chart(basis)})
-    return output
-
-
-def burst_sensor_candidates(data, period):
-    """Ранжирует датчики по изменению вклада модели в периоде роста."""
-    risk = data["model"]
-    if not risk["available"]:
-        return "", risk["reason"]
-    times = data["labels"]["datetime"]
-    period_mask = (times >= period["Начало"]) & (times <= period["Конец"])
-    reference_mask = (np.arange(len(data["bad"])) < data["split"]) & (data["bad"] == 0)
-    if not period_mask.any() or not reference_mask.any():
-        return "", "Недостаточно изделий для сравнения с опорной историей."
-    contributions = risk["contributions"]
-    difference = contributions.loc[period_mask].mean() - contributions.loc[reference_mask].mean()
-    result = pd.DataFrame({
-        "Датчик": difference.index,
-        "Изменение вклада в балл модели": difference.values,
-    })
-    result = result.sort_values("Изменение вклада в балл модели", ascending=False).head(5)
-    result["Изменение вклада в балл модели"] = result["Изменение вклада в балл модели"].round(2)
-    return table_html(result.reset_index(drop=True)), ""
 
 
 def save_uploads(files, password):
@@ -376,11 +300,14 @@ def home():
             "bad_rate": float(data["bad"].mean()),
             "first_date": data["labels"]["datetime"].min(),
             "last_date": data["labels"]["datetime"].max(),
-            "periods": len(data["late"]["table"]),
             "sensor_count": data["sensors"].shape[1],
             "kept_sensors": data["clean"].shape[1],
-            "missing_before": float(data["sensors"].isna().to_numpy().mean()),
+            "missing_before": float(
+                data["sensors"][data["clean"].columns].isna().to_numpy().mean()
+            ),
             "missing_after": float(data["clean"].isna().to_numpy().mean()),
+            "imputed_cells": data["imputed_count"],
+            "unfilled_sensors": len(data["unfilled_sensors"]),
             "data_min": source_times.min().date().isoformat(),
             "data_max": source_times.max().date().isoformat(),
         }
@@ -391,30 +318,6 @@ def home():
     return render_template("home.html", summary=summary, period=period,
                            shewhart=charts.p_chart(data) if data else "",
                            cleanup=cleanup,
-                           message=STATE["message"])
-
-
-@app.route("/late", methods=["GET", "POST"])
-def late_page():
-    """Сравнивает сроки обнаружения роста на разных временных масштабах."""
-    data = current_data()
-    if request.method == "POST":
-        return redirect(url_for("late_page", period=request.form.get("period", "0")))
-    if not data:
-        return render_template("late.html", message=STATE["message"])
-    period, index = selected_period(data)
-    scales = charts.period_scale_charts(data, period) if period is not None else ""
-    bases = signal_basis(data, period) if period is not None else []
-    candidates, candidates_reason = (
-        burst_sensor_candidates(data, period) if period is not None else ("", "")
-    )
-    table = table_html(data["late"]["table"])
-    summary = period_summary(data, period) if period is not None else None
-    return render_template("late.html", data=data, period=period, index=index,
-                           periods=data["late"]["table"], summary=summary,
-                           table=table, scales=scales,
-                           rolling=charts.p_chart(data), bases=bases,
-                           candidates=candidates, candidates_reason=candidates_reason,
                            message=STATE["message"])
 
 
@@ -453,7 +356,7 @@ def sensor_page():
 
 @app.route("/limits", methods=["GET", "POST"])
 def limits_page():
-    """Показывает распределение выбранного датчика и границы 3σ."""
+    """Показывает распределение выбранного датчика и границы 2σ и 3σ."""
     data = current_data()
     if not data:
         return render_template("limits.html", message=STATE["message"])
@@ -464,7 +367,8 @@ def limits_page():
     row = border.iloc[0]
     deviation = row["Направление"] * (data["clean"][name] - row["Центр"]) / row["Сигма"]
     history = []
-    for zone, cutoff in [("Жёлтая", 2), ("Красная", 3)]:
+    for zone, cutoff in [("Жёлтая", functions.YELLOW_SIGMA),
+                         ("Красная", functions.RED_SIGMA)]:
         selected = deviation >= cutoff
         count = int(selected.sum())
         defects = int(data["bad"][selected.to_numpy()].sum())
@@ -513,7 +417,9 @@ def attention_page():
                for item in defect_indices]
     defects = defect_details(data, index)
     recent_rate = float(data["bad"][-RECENT_COUNT:].mean())
-    limit = data["ordinary"] + 3 * np.sqrt(data["ordinary"] * (1 - data["ordinary"]) / RECENT_COUNT)
+    limit = data["ordinary"] + functions.RED_SIGMA * np.sqrt(
+        data["ordinary"] * (1 - data["ordinary"]) / RECENT_COUNT
+    )
     last_time = data["labels"].loc[latest_index, "datetime"]
     return render_template("attention.html", data=data,
                            latest=zone_table_html(last_readings, show_zone=False),
@@ -543,16 +449,16 @@ def latest_sensor_readings(data, index):
             rows.append([name, "Нет данных", np.nan, np.nan, np.nan, 0, np.nan])
             continue
         deviation = border["Направление"] * (value - border["Центр"]) / border["Сигма"]
-        if deviation >= 3:
+        if deviation >= functions.RED_SIGMA:
             zone = "красная"
             boundary = border["Красная"]
-        elif deviation >= 2:
+        elif deviation >= functions.YELLOW_SIGMA:
             zone = "жёлтая"
             boundary = border["Жёлтая"]
         else:
             zone = "зелёная"
             boundary = border["Жёлтая"]
-        over_yellow = border["Направление"] * (data["clean"][name] - border["Центр"]) / border["Сигма"] >= 2
+        over_yellow = border["Направление"] * (data["clean"][name] - border["Центр"]) / border["Сигма"] >= functions.YELLOW_SIGMA
         count = int(over_yellow.sum())
         rate = float(data["bad"][over_yellow.to_numpy()].mean()) if count else np.nan
         rows.append([name, zone, value, boundary, deviation, count, rate])
@@ -571,12 +477,12 @@ def sensor_health_summary(data):
     window = min(HEALTH_WINDOW, len(data["bad"]))
     split = data["split"]
     for name in data["keys"]:
-        training_missing = data["clean"][name].iloc[:split].isna()
+        training_missing = data["sensors"][name].iloc[:split].isna()
         normal = float(training_missing.mean())
         standard_error = np.sqrt(normal * (1 - normal) / window)
-        yellow = min(1.0, normal + 2 * standard_error)
-        red = min(1.0, normal + 3 * standard_error)
-        recent_missing = data["clean"][name].tail(window).isna()
+        yellow = min(1.0, normal + functions.YELLOW_SIGMA * standard_error)
+        red = min(1.0, normal + functions.RED_SIGMA * standard_error)
+        recent_missing = data["sensors"][name].tail(window).isna()
         rate = float(recent_missing.mean())
         if rate > red:
             zone = "красная"
@@ -636,7 +542,7 @@ def risk_page():
     contribution = risk["contributions"].iloc[index].rename("Вклад").reset_index()
     contribution.columns = ["Датчик", "Вклад"]
     roc, bars = charts.risk_charts(risk, contribution)
-    missing = data["clean"][risk["sensors"]].tail(RECENT_COUNT).isna().mean()
+    missing = data["sensors"][risk["sensors"]].tail(RECENT_COUNT).isna().mean()
     silent = list(missing[missing > SILENT_LIMIT].index)
     return render_template("risk.html", data=data, risk=risk, index=index,
                            level=risk["levels"][index], roc=roc, contributions=bars,

@@ -23,9 +23,16 @@
   <article class="card"><span>Период данных</span><strong>{{ summary.first_date.strftime("%d.%m.%Y") }} — {{ summary.last_date.strftime("%d.%m.%Y") }}</strong></article>
   <article class="card"><span>Изделий в наборе</span><strong>{{ summary.rows }}</strong></article>
   <article class="card"><span>Бракованных изделий</span><strong>{{ summary.bad }} ({{ "%.2f"|format(summary.bad_rate * 100) }}%)</strong></article>
-  <article class="card"><span>Датчиков осталось после очистки</span><strong>{{ summary.kept_sensors }} / {{ summary.sensor_count }}</strong></article>
-  <article class="card"><span>Пустые ячейки</span><strong>{{ "%.2f"|format(summary.missing_before * 100) }}% → {{ "%.2f"|format(summary.missing_after * 100) }}%</strong></article>
-  <article class="card"><span>Периодов роста найдено в истории</span><strong>{{ summary.periods }}</strong></article>
+  <article class="card"><span>Датчиков в анализе</span><strong>{{ summary.kept_sensors }} / {{ summary.sensor_count }}</strong></article>
+  <article class="card"><span>Пустые ячейки: исходные → после заполнения</span><strong>{{ "%.2f"|format(summary.missing_before * 100) }}% → {{ "%.2f"|format(summary.missing_after * 100) }}%</strong></article>
+  <article class="card"><span>Ячеек заполнено</span><strong>{{ summary.imputed_cells }}</strong></article>
+  <article class="card"><span>Датчиков с незаполненными пропусками</span><strong>{{ summary.unfilled_sensors }}</strong></article>
+</section>
+<section class="notice warning" role="note">
+  Для эксперимента пропуски заполнены медианой значений датчика на бракованных изделиях первых 80% периода.
+  Поскольку при заполнении используется метка брака, результаты Манна—Уитни и ML могут быть искусственно завышены
+  и не являются независимой оценкой качества модели. До заполнения удаляются датчики с пропусками более 50%
+  и с нулём или одним уникальным значением; диагностика пропусков использует исходные данные.
 </section>
 <section class="status notice"><b>Расчёты выполнены для выбранного периода.</b> Последнее изделие в нём: {{ summary.last_date.strftime("%d.%m.%Y %H:%M") }}.</section>
 <section class="card">
@@ -36,7 +43,7 @@
 <section class="card">
   <h2>Очистка датчиков</h2>
   <div class="chart">{{ cleanup[0]|safe }}</div>
-  <p class="caption">Столбцы показывают, сколько датчиков осталось и сколько удалено по каждой причине. График нужен, чтобы оценить, сколько признаков доступно для дальнейшего анализа.</p>
+  <p class="caption">Показывается число датчиков, оставшихся после очистки и удалённых из-за пропусков выше 50% или 0–1 уникальных значений.</p>
 </section>
 {% else %}
 <section class="status warning"><b>⚠ Внимание</b> Данные пока не загружены.</section>

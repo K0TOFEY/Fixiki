@@ -1,14 +1,8 @@
 """Расчёты и чтение данных для Flask-дашборда."""
 
-import importlib.util
-import logging
-import socket
-import subprocess
-import tempfile
-
 import numpy as np
 import pandas as pd
-from scipy.stats import binom, mannwhitneyu, spearmanr
+from scipy.stats import mannwhitneyu, spearmanr
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -22,15 +16,16 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
 
 MAX_MISSING = 0.50  # Удаляем датчик, если больше половины значений пустые.
-MIN_UNIQUE = 1  # Удаляем константы.
+MIN_UNIQUE = 1  # Удаляем датчики с нулём или одним уникальным значением.
 TRAIN_SHARE = 0.80  # Первые 80% по времени — учебный период.
 MODEL_FIT_SHARE = 0.60  # Первые 60% — обучение; следующие 20% — выбор порога.
-TOP_COUNT = 15  # Число датчиков в каждом рейтинге.
+TOP_COUNT = 15  # Число датчиков в наборах ключевых признаков.
+YELLOW_SIGMA = 2
+RED_SIGMA = 3
 TREE_COUNT = 400  # Число деревьев в лесу.
 MIN_LEAF = 5  # Минимум изделий в листе дерева.
 RANDOM_SEED = 42  # Постоянное состояние генератора.
@@ -58,13 +53,8 @@ MIN_TARGET_RECALL = 0.50  # На валидации нужно находить 
 MODEL_BOOTSTRAPS = 500  # Повторы для интервала ROC-AUC.
 MODEL_LOW = 0.005  # Нижний квантиль обрезки признаков.
 MODEL_HIGH = 0.995  # Верхний квантиль обрезки признаков.
-logger = logging.getLogger(__name__)
 RECENT_COUNT = 20  # Размер окна актуальных измерений.
 SIGNAL_WINDOW = 20  # Окно раннего сигнала по доле брака.
-RULE_N = 5  # Сколько браков нужно для правила N из M.
-RULE_M = 20  # Размер окна правила N из M.
-CUSUM_RUN_LENGTH = 300  # Целевая частота ложной тревоги CUSUM.
-CUSUM_SIMULATIONS = 3000  # Повторы калибровки CUSUM.
 WEEK_ALPHA = 0.01  # Граница недели соответствует коридору 99%.
 
 
@@ -118,7 +108,10 @@ def clean_sensors(sensors):
     missing = sensors.isna().mean()
     unique = sensors.nunique(dropna=True)
     remove_missing = list(missing[missing > MAX_MISSING].index)
-    remove_unique = [name for name in unique[unique <= MIN_UNIQUE].index if name not in remove_missing]
+    remove_unique = [
+        name for name in unique[unique <= MIN_UNIQUE].index
+        if name not in remove_missing
+    ]
     removed = remove_missing + remove_unique
     clean = sensors.drop(columns=removed)
     rows = []
@@ -127,6 +120,19 @@ def clean_sensors(sensors):
         rows.append([name, reason, missing[name], unique[name]])
     table = pd.DataFrame(rows, columns=["Датчик", "Причина", "Пропусков", "Уникальных значений"])
     return clean, missing, remove_missing, remove_unique, table
+
+
+def fill_missing_with_defect_medians(sensors, bad, train_end):
+    """Заполняет пропуски медианами датчиков на бракованных изделиях train-отрезка."""
+    defect_rows = sensors.iloc[:train_end].loc[bad[:train_end] == 1]
+    defect_medians = defect_rows.replace([np.inf, -np.inf], np.nan).median()
+    filled = sensors.fillna(defect_medians)
+    imputed_count = int((sensors.isna() & filled.notna()).to_numpy().sum())
+    unfilled_sensors = [
+        name for name in sensors.columns
+        if sensors[name].isna().any() and pd.isna(defect_medians[name])
+    ]
+    return filled, imputed_count, unfilled_sensors
 
 
 def correct_p_values(p_values):
@@ -156,7 +162,7 @@ def mann_ranking(sensors, bad, split):
             p_values.append(test.pvalue)
     result = pd.DataFrame(rows, columns=["Датчик", "AUC", "p"])
     result["q"] = correct_p_values(p_values)
-    return result.sort_values(["AUC", "q"], ascending=[False, True]).head(TOP_COUNT)
+    return result.sort_values(["AUC", "q"], ascending=[False, True])
 
 
 def forest_ranking(sensors, bad, split, *, evaluate_auc=True):
@@ -167,7 +173,7 @@ def forest_ranking(sensors, bad, split, *, evaluate_auc=True):
                                    min_samples_leaf=MIN_LEAF, random_state=RANDOM_SEED)
     model.fit(train.fillna(medians), bad[:split])
     ranking = pd.DataFrame({"Датчик": sensors.columns, "Важность": model.feature_importances_})
-    ranking = ranking.sort_values("Важность", ascending=False).head(TOP_COUNT)
+    ranking = ranking.sort_values("Важность", ascending=False)
     score = None
     if evaluate_auc:
         test = sensors.iloc[split:].fillna(medians)
@@ -202,7 +208,8 @@ def make_borders(sensors, bad, split):
             continue
         direction = choose_direction(good, defect, center)
         rows.append([name, center, sigma, direction,
-                     center + direction * 2 * sigma, center + direction * 3 * sigma])
+                     center + direction * YELLOW_SIGMA * sigma,
+                     center + direction * RED_SIGMA * sigma])
     return pd.DataFrame(rows, columns=["Датчик", "Центр", "Сигма", "Направление", "Жёлтая", "Красная"])
 
 
@@ -225,7 +232,7 @@ def make_weekly_data(sensors, labels, bad, borders, names):
     for name in names:
         border = borders[borders["Датчик"] == name].iloc[0]
         direction = border["Направление"]
-        zone = direction * (heat[name] - border["Центр"]) / border["Сигма"] >= 2
+        zone = direction * (heat[name] - border["Центр"]) / border["Сигма"] >= YELLOW_SIGMA
         heat[name] = zone.where(heat[name].notna())
     heatmap = heat.groupby("Неделя")[names].mean().T
     medians = sensors[names[:6]].copy()
@@ -239,10 +246,10 @@ def _ranked_model_sensors(clean, bad, train_end):
     mann = mann_ranking(clean, bad, train_end)
     forest, _ = forest_ranking(clean, bad, train_end, evaluate_auc=False)
     mann_ranks = {
-        name: rank for rank, name in enumerate(mann["Датчик"], start=1)
+        name: rank for rank, name in enumerate(mann["Датчик"].head(TOP_COUNT), start=1)
     }
     forest_ranks = {
-        name: rank for rank, name in enumerate(forest["Датчик"], start=1)
+        name: rank for rank, name in enumerate(forest["Датчик"].head(TOP_COUNT), start=1)
     }
     candidates = set(mann_ranks) | set(forest_ranks)
     missing_rank = TOP_COUNT + 1
@@ -635,366 +642,6 @@ def make_model_comparison(clean, bad, split, names=None):
     return {"available": True, "fit_end": fit_end, "split": split, "models": results}
 
 
-def _automl_autogluon(train, train_bad, validation, test):
-    from autogluon.tabular import TabularPredictor
-
-    with tempfile.TemporaryDirectory(prefix="fixiki-autogluon-") as path:
-        train_data = train.copy()
-        train_data["label"] = train_bad
-        predictor = TabularPredictor(
-            label="label",
-            problem_type="binary",
-            eval_metric="roc_auc",
-            path=path,
-            verbosity=0,
-        )
-        fit_options = {}
-        if importlib.util.find_spec("torch") is None:
-            fit_options["excluded_model_types"] = ["NN_TORCH", "FASTAI"]
-        predictor.fit(
-            train_data,
-            time_limit=30,
-            presets="medium_quality",
-            num_cpus=1,
-            num_gpus=0,
-            **fit_options,
-        )
-        validation_scores = predictor.predict_proba(validation)[1].to_numpy()
-        test_scores = predictor.predict_proba(test)[1].to_numpy()
-    return validation_scores, test_scores
-
-
-def _automl_pycaret(train, train_bad, validation, test):
-    from pandas.io.formats.style import Styler
-
-    if not hasattr(Styler, "applymap") and hasattr(Styler, "map"):
-        # PyCaret 3 uses the Styler method removed in pandas 3.
-        setattr(Styler, "applymap", Styler.map)
-
-    import sklearn.utils
-
-    if not hasattr(sklearn.utils, "_print_elapsed_time"):
-        from sklearn.utils._user_interface import _print_elapsed_time
-
-        # PyCaret 3 imports this helper from its old sklearn.utils namespace.
-        setattr(sklearn.utils, "_print_elapsed_time", _print_elapsed_time)
-
-    from pycaret.classification import compare_models, setup
-
-    train_data = train.copy()
-    train_data["label"] = train_bad
-    setup(
-        data=train_data,
-        target="label",
-        session_id=RANDOM_SEED,
-        fold_strategy="timeseries",
-        fold=3,
-        data_split_shuffle=False,
-        data_split_stratify=False,
-        fold_shuffle=False,
-        n_jobs=1,
-        html=False,
-        verbose=False,
-        memory=False,
-    )
-    model = compare_models(sort="AUC", n_select=1, budget_time=1, verbose=False)
-    return (
-        model.predict_proba(validation)[:, 1],
-        model.predict_proba(test)[:, 1],
-    )
-
-
-def _automl_mljar(train, train_bad, validation, test):
-    import matplotlib
-
-    matplotlib.use("Agg", force=True)
-    from supervised.automl import AutoML
-
-    with tempfile.TemporaryDirectory(prefix="fixiki-mljar-") as path:
-        automl = AutoML(
-            mode="Perform",
-            total_time_limit=30,
-            algorithms="auto",
-            eval_metric="auc",
-            results_path=path,
-            validation_strategy={
-                "validation_type": "kfold",
-                "k_folds": 3,
-                "shuffle": False,
-            },
-            golden_features=False,
-            features_selection=False,
-            train_ensemble=True,
-        )
-        automl.fit(train, train_bad)
-        validation_scores = automl.predict_proba(validation)[:, 1]
-        test_scores = automl.predict_proba(test)[:, 1]
-    return validation_scores, test_scores
-
-
-def _automl_h2o(train, train_bad, validation, test):
-    import h2o
-    from h2o.automl import H2OAutoML
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    try:
-        h2o.init(
-            ip="127.0.0.1",
-            port=port,
-            nthreads=1,
-            max_mem_size="2G",
-            verbose=False,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError) as error:
-        raise RuntimeError(
-            "Для H2O AutoML требуется установленная Java (JRE или JDK)."
-        ) from error
-    try:
-        train_data = h2o.H2OFrame(train)
-        train_data["label"] = h2o.H2OFrame(pd.DataFrame({"label": train_bad}))[
-            "label"
-        ].asfactor()
-        validation_data = h2o.H2OFrame(validation)
-        test_data = h2o.H2OFrame(test)
-        automl = H2OAutoML(
-            max_runtime_secs=30,
-            seed=RANDOM_SEED,
-            sort_metric="AUC",
-            nfolds=3,
-            verbosity="warn",
-        )
-        automl.train(x=list(train.columns), y="label", training_frame=train_data)
-        validation_scores = automl.leader.predict(validation_data)["p1"].as_data_frame().iloc[:, 0].to_numpy()
-        test_scores = automl.leader.predict(test_data)["p1"].as_data_frame().iloc[:, 0].to_numpy()
-    finally:
-        h2o.shutdown(prompt=False)
-    return validation_scores, test_scores
-
-
-def _automl_flaml(train, train_bad, validation, test):
-    from flaml import AutoML
-
-    automl = AutoML()
-    automl.fit(
-        X_train=train,
-        y_train=train_bad,
-        task="classification",
-        metric="roc_auc",
-        time_budget=30,
-        eval_method="holdout",
-        split_type="time",
-        split_ratio=0.2,
-        n_jobs=1,
-        seed=RANDOM_SEED,
-        verbose=0,
-    )
-    return (
-        automl.predict_proba(validation)[:, 1],
-        automl.predict_proba(test)[:, 1],
-    )
-
-
-def _automl_tpot(train, train_bad, validation, test):
-    from tpot import TPOTClassifier
-
-    automl = TPOTClassifier(
-        generations=None,
-        population_size=20,
-        max_time_mins=0.5,
-        max_eval_time_mins=0.25,
-        scorers=["roc_auc"],
-        cv=TimeSeriesSplit(n_splits=3),
-        n_jobs=1,
-        processes=False,
-        random_state=RANDOM_SEED,
-        verbose=0,
-    )
-    automl.fit(train, train_bad)
-    if not hasattr(automl, "predict_proba"):
-        raise RuntimeError("Выбранный TPOT-пайплайн не поддерживает predict_proba.")
-    return (
-        automl.predict_proba(validation)[:, 1],
-        automl.predict_proba(test)[:, 1],
-    )
-
-
-AUTOML_RUNNERS = [
-    ("AutoGluon", "autogluon", "autogluon.tabular", _automl_autogluon),
-    ("PyCaret", "pycaret", "pycaret", _automl_pycaret),
-    ("MLJAR", "supervised", "mljar-supervised", _automl_mljar),
-    ("H2O AutoML", "h2o", "h2o", _automl_h2o),
-    ("FLAML", "flaml", "flaml", _automl_flaml),
-    ("TPOT", "tpot", "tpot", _automl_tpot),
-]
-
-
-def make_automl_comparison(clean, bad, split, names=None):
-    """Runs optional AutoML packages on the same chronological model splits."""
-    fit_end = int(len(bad) * MODEL_FIT_SHARE)
-    names = names if names is not None else model_sensors(clean, bad, fit_end)
-    if len(names) < MODEL_FEATURE_COUNT or len(np.unique(bad[:fit_end])) != 2:
-        reason = "Недостаточно ключевых датчиков или меток."
-        return {
-            "available": False,
-            "reason": reason,
-            "fit_end": fit_end,
-            "split": split,
-            "models": [
-                {"name": name, "available": False, "reason": reason}
-                for name, _, _, _ in AUTOML_RUNNERS
-            ],
-        }
-    if len(np.unique(bad[fit_end:split])) != 2:
-        reason = "В промежуточных 20% нет обоих классов для выбора порога."
-        return {
-            "available": False,
-            "reason": reason,
-            "fit_end": fit_end,
-            "split": split,
-            "models": [
-                {"name": name, "available": False, "reason": reason}
-                for name, _, _, _ in AUTOML_RUNNERS
-            ],
-        }
-    if len(np.unique(bad[split:])) != 2:
-        reason = "В последних 20% нет обоих классов для проверки."
-        return {
-            "available": False,
-            "reason": reason,
-            "fit_end": fit_end,
-            "split": split,
-            "models": [
-                {"name": name, "available": False, "reason": reason}
-                for name, _, _, _ in AUTOML_RUNNERS
-            ],
-        }
-
-    train = clean[names].iloc[:fit_end].copy()
-    lower = train.quantile(MODEL_LOW)
-    upper = train.quantile(MODEL_HIGH)
-    medians = train.clip(lower=lower, upper=upper, axis="columns").median().fillna(0)
-    values = (
-        clean[names]
-        .clip(lower=lower, upper=upper, axis="columns")
-        .fillna(medians)
-        .reset_index(drop=True)
-    )
-    train = values.iloc[:fit_end].reset_index(drop=True)
-    validation = values.iloc[fit_end:split].reset_index(drop=True)
-    test = values.iloc[split:].reset_index(drop=True)
-    train_bad = bad[:fit_end]
-    validation_bad = bad[fit_end:split]
-    test_bad = bad[split:]
-    results = []
-
-    for name, import_name, package, runner in AUTOML_RUNNERS:
-        try:
-            validation_scores, test_scores = runner(
-                train, train_bad, validation, test
-            )
-            if (
-                len(validation_scores) != len(validation_bad)
-                or len(test_scores) != len(test_bad)
-                or not np.isfinite(validation_scores).all()
-                or not np.isfinite(test_scores).all()
-            ):
-                raise ValueError("Модель вернула некорректные оценки.")
-            threshold, threshold_selection = precision_at_minimum_recall_threshold(
-                validation_bad, validation_scores
-            )
-            metrics = classification_metrics(
-                test_bad, (test_scores >= threshold).astype(int)
-            )
-            metrics.update({"count": len(test_bad), "defects": int(test_bad.sum())})
-            default_metrics = classification_metrics(
-                test_bad, (test_scores >= 0.5).astype(int)
-            )
-            results.append({
-                "name": name,
-                "available": True,
-                "threshold": threshold,
-                "threshold_selection": threshold_selection,
-                "metrics": metrics,
-                "default_metrics": default_metrics,
-                "default_threshold": 0.5,
-                "auc": roc_auc_score(test_bad, test_scores),
-            })
-        except ModuleNotFoundError as error:
-            logger.warning("Для AutoML-платформы %s не найден модуль %s.", name, error.name)
-            reason = (
-                f"Пакет {package} не установлен. Установите: pip install {package}."
-                if error.name in {import_name, import_name.split(".")[0]}
-                else f"Не найден модуль {error.name}, необходимый для {name}."
-            )
-            results.append({
-                "name": name,
-                "available": False,
-                "reason": reason,
-            })
-        except Exception as error:
-            logger.exception("AutoML-платформа %s завершилась с ошибкой.", name)
-            results.append({
-                "name": name,
-                "available": False,
-                "reason": f"Не удалось выполнить AutoML: {error}",
-            })
-
-    available = any(model["available"] for model in results)
-    comparison = {
-        "available": available,
-        "fit_end": fit_end,
-        "split": split,
-        "models": results,
-    }
-    if not available:
-        comparison["reason"] = "Ни один AutoML-инструмент не удалось запустить."
-    return comparison
-
-
-def make_cusum_threshold(rate):
-    """Калибрует порог CUSUM по симуляциям с целевой частотой ложной тревоги 1/300."""
-    rate = min(max(rate, 0.0001), 0.5)
-    target = min(max(rate * 2, rate + 0.01), 0.5)
-    random = np.random.default_rng(RANDOM_SEED)
-    counts = random.binomial(1, rate, size=(CUSUM_SIMULATIONS, CUSUM_RUN_LENGTH))
-    change = counts * np.log(target / rate) + (1 - counts) * np.log((1 - target) / (1 - rate))
-    current = np.zeros(CUSUM_SIMULATIONS)
-    maximum = np.zeros(CUSUM_SIMULATIONS)
-    for column in range(CUSUM_RUN_LENGTH):
-        current = np.maximum(0, current + change[:, column])
-        maximum = np.maximum(maximum, current)
-    return float(np.quantile(maximum, 1 - 1 / CUSUM_RUN_LENGTH)), target
-
-
-def make_online_signals(bad, rate):
-    """Строит CUSUM и правило 5 из 20 для последовательности изделий."""
-    threshold, target = make_cusum_threshold(rate)
-    increment = bad * np.log(target / rate) + (1 - bad) * np.log((1 - target) / (1 - rate))
-    cusum = np.zeros(len(bad))
-    alarms = np.zeros(len(bad), dtype=bool)
-    total = 0
-    for index in range(len(bad)):
-        total = max(0, total + increment[index])
-        cusum[index] = total
-        if total >= threshold:
-            alarms[index] = True
-            total = 0
-    recent_bad = pd.Series(bad).rolling(RULE_M, min_periods=RULE_M).sum().to_numpy()
-    rule_alarm = recent_bad >= RULE_N
-    active = False
-    for index in range(len(rule_alarm)):
-        if rule_alarm[index] and active:
-            rule_alarm[index] = False
-        elif rule_alarm[index]:
-            active = True
-        else:
-            active = False
-    return {"cusum": cusum, "cusum_alarm": alarms, "threshold": threshold,
-            "rule_alarm": rule_alarm, "rule_count": recent_bad}
-
-
 def make_attention(data, index):
     """Показывает ключевые датчики, их зоны и частоту брака за жёлтой границей."""
     rows = []
@@ -1002,12 +649,12 @@ def make_attention(data, index):
         value = data["clean"].loc[index, name]
         border = data["borders"][data["borders"]["Датчик"] == name].iloc[0]
         signed = border["Направление"] * (value - border["Центр"]) / border["Сигма"] if pd.notna(value) else np.nan
-        if pd.notna(signed) and signed >= 2:
-            mask = border["Направление"] * (data["clean"][name] - border["Центр"]) / border["Сигма"] >= 2
+        if pd.notna(signed) and signed >= YELLOW_SIGMA:
+            mask = border["Направление"] * (data["clean"][name] - border["Центр"]) / border["Сигма"] >= YELLOW_SIGMA
             count = int(mask.sum())
             defects = int(data["bad"][mask.to_numpy()].sum())
-            zone = "красная" if signed >= 3 else "жёлтая"
-            boundary = border["Красная"] if signed >= 3 else border["Жёлтая"]
+            zone = "красная" if signed >= RED_SIGMA else "жёлтая"
+            boundary = border["Красная"] if signed >= RED_SIGMA else border["Жёлтая"]
             rows.append([name, zone, value, boundary, signed, defects / count if count else 0, count, index])
     return pd.DataFrame(rows, columns=["Датчик", "Зона", "Значение", "Граница", "Сигмы", "Доля брака", "Изделий", "Номер изделия"])
 
@@ -1016,88 +663,11 @@ def check_manual_value(data, name, value):
     """Сравнивает ручное значение с границей и добавляет историческую частоту брака."""
     border = data["borders"][data["borders"]["Датчик"] == name].iloc[0]
     sigma = border["Направление"] * (value - border["Центр"]) / border["Сигма"]
-    zone = "Высокая" if sigma >= 3 else "Повышенная" if sigma >= 2 else "Обычная"
-    mask = border["Направление"] * (data["clean"][name] - border["Центр"]) / border["Сигма"] >= 2
+    zone = "Высокая" if sigma >= RED_SIGMA else "Повышенная" if sigma >= YELLOW_SIGMA else "Обычная"
+    mask = border["Направление"] * (data["clean"][name] - border["Центр"]) / border["Сигма"] >= YELLOW_SIGMA
     count = int(mask.sum())
     rate = float(data["bad"][mask.to_numpy()].mean()) if count else np.nan
     return [name, value, zone, round(sigma, 2), rate, count]
-
-
-def make_growth_periods(weekly, rate):
-    """Находит последовательные недели выше верхней биномиальной границы."""
-    weekly = weekly.copy()
-    weekly["Верхняя граница"] = binom.ppf(0.99, weekly["count"], rate) / weekly["count"]
-    weekly["Выше границы"] = weekly["Доля"] > weekly["Верхняя граница"]
-    periods = []
-    start = None
-    quiet = 0
-    for index, row in weekly.iterrows():
-        if row["Выше границы"] and start is None:
-            start = index
-        if start is not None and row["Выше границы"]:
-            quiet = 0
-        elif start is not None:
-            quiet += 1
-            if quiet == 2 or index == weekly.index[-1]:
-                periods.append({"start": start, "end": index - quiet})
-                start = None
-                quiet = 0
-    if start is not None:
-        periods.append({"start": start, "end": weekly.index[-1]})
-    return periods
-
-
-def report_alarm(times, bad, frequency, rate, start):
-    """Возвращает первую дату, когда агрегированный отчёт превысил коридор."""
-    frame = pd.DataFrame({"Дата": times, "Брак": bad}).set_index("Дата")
-    report = frame.resample(frequency)["Брак"].agg(["sum", "count"])
-    report["end"] = report.index + pd.tseries.frequencies.to_offset(frequency)
-    report["upper"] = binom.ppf(0.99, report["count"], rate)
-    for _, row in report.iterrows():
-        if row["end"] >= start and row["sum"] > row["upper"]:
-            return row["end"]
-    return None
-
-
-def extra_defects(bad, times, start, detected, rate):
-    """Считает превышение фактического брака над базовым до обнаружения."""
-    if detected is None:
-        return None
-    mask = (times >= start) & (times <= detected)
-    return int(bad[mask].sum() - mask.sum() * rate)
-
-
-def late_detection(data):
-    """Собирает шкалы и сроки дневного, недельного, месячного и раннего сигналов."""
-    times = data["labels"]["datetime"]
-    bad = data["bad"]
-    periods = make_growth_periods(data["weekly"], data["ordinary"])
-    online = make_online_signals(bad, data["ordinary"])
-    rows = []
-    for period in periods:
-        first_week = data["weekly"].loc[period["start"], "Дата"]
-        last_week = data["weekly"].loc[period["end"], "Дата"]
-        start = times[(times >= first_week - pd.Timedelta(days=6)) & (times <= first_week)].min()
-        end = times[(times >= last_week - pd.Timedelta(days=6)) & (times <= last_week)].max()
-        starts = np.flatnonzero(times >= start)
-        start_index = int(starts[0]) if len(starts) else len(bad)
-        detected = {"День": report_alarm(times, bad, "D", data["ordinary"], start),
-                    "Неделя": report_alarm(times, bad, "W-MON", data["ordinary"], start),
-                    "Месяц": report_alarm(times, bad, "MS", data["ordinary"], start),
-                    "CUSUM": first_alarm(times, online["cusum_alarm"], start_index),
-                    "5 из 20": first_alarm(times, online["rule_alarm"], start_index)}
-        row = {"Начало": start, "Конец": end}
-        for method, date in detected.items():
-            row[method] = date
-            row[method + " · лишний брак"] = extra_defects(bad, times, start, date, data["ordinary"])
-        rows.append(row)
-    return {"periods": periods, "table": pd.DataFrame(rows), "online": online}
-
-
-def first_alarm(times, alarms, start):
-    """Ищет первое срабатывание после начала периода роста."""
-    found = np.flatnonzero(alarms[start:])
-    return times.iloc[start + int(found[0])] if len(found) else None
 
 
 def calculate(sensors, labels):
@@ -1105,9 +675,15 @@ def calculate(sensors, labels):
     bad = (labels["label"].to_numpy() == 1).astype(int)
     split = int(len(sensors) * TRAIN_SHARE)
     clean, missing, remove_missing, remove_unique, removed = clean_sensors(sensors)
+    clean, imputed_count, unfilled_sensors = fill_missing_with_defect_medians(
+        clean, bad, split
+    )
     mann = mann_ranking(clean, bad, split)
     forest, forest_auc = forest_ranking(clean, bad, split)
-    keys = list(dict.fromkeys(mann["Датчик"].tolist() + forest["Датчик"].tolist()))
+    keys = list(dict.fromkeys(
+        mann["Датчик"].head(TOP_COUNT).tolist()
+        + forest["Датчик"].head(TOP_COUNT).tolist()
+    ))
     borders = make_borders(clean, bad, split)
     keys = [name for name in keys if name in borders["Датчик"].tolist()]
     dates = labels["datetime"].iloc[:split]
@@ -1118,10 +694,11 @@ def calculate(sensors, labels):
     model_features = model_sensors(clean, bad, model_fit_end)
     result = {"sensors": sensors, "clean": clean, "labels": labels, "bad": bad,
               "missing": missing, "remove_missing": remove_missing, "remove_unique": remove_unique,
-              "removed": removed, "mann": mann, "forest": forest, "keys": keys, "borders": borders,
+              "removed": removed, "imputed_count": imputed_count,
+              "unfilled_sensors": unfilled_sensors,
+              "mann": mann, "forest": forest, "keys": keys, "borders": borders,
               "weekly": weekly, "heatmap": heatmap, "medians": medians, "ordinary": ordinary,
               "correlations": make_correlations(clean, keys, bad), "split": split,
               "forest_auc": forest_auc, "model_features": model_features,
               "model": make_model(clean, bad, split, model_features)}
-    result["late"] = late_detection(result)
     return result

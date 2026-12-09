@@ -11,18 +11,36 @@
   <a class="skip-link" href="#main-content">К содержимому</a>
   <aside class="sidebar">
     <h2>Контроль качества</h2>
-    <nav aria-label="Основная навигация">
-      <a class="{% if request.endpoint == 'home' %}active{% endif %}" href="{{ url_for('home') }}" {% if request.endpoint == 'home' %}aria-current="page"{% endif %}>Главная</a>
-      <a class="attention-status {{ attention_zone_class }}{% if request.endpoint == 'attention_page' %} active{% endif %}" href="{{ url_for('attention_page') }}" {% if request.endpoint == 'attention_page' %}aria-current="page"{% endif %}>Обрати внимание</a>
-      <a class="{% if request.endpoint == 'sensors_page' %}active{% endif %}" href="{{ url_for('sensors_page') }}" {% if request.endpoint == 'sensors_page' %}aria-current="page"{% endif %}>Датчики и связи</a>
-      <a class="{% if request.endpoint == 'sensor_page' %}active{% endif %}" href="{{ url_for('sensor_page') }}" {% if request.endpoint == 'sensor_page' %}aria-current="page"{% endif %}>Датчик подробно</a>
-      <a class="{% if request.endpoint == 'time_page' %}active{% endif %}" href="{{ url_for('time_page') }}" {% if request.endpoint == 'time_page' %}aria-current="page"{% endif %}>Когда и где</a>
-      <a class="{% if request.endpoint == 'risk_page' %}active{% endif %}" href="{{ url_for('risk_page') }}" {% if request.endpoint == 'risk_page' %}aria-current="page"{% endif %}>Оценка модели</a>
-      <a class="{% if request.endpoint == 'testing_page' %}active{% endif %}" href="{{ url_for('testing_page') }}" {% if request.endpoint == 'testing_page' %}aria-current="page"{% endif %}>Тестирование</a>
-      <a class="{% if request.endpoint == 'upload_page' %}active{% endif %}" href="{{ url_for('upload_page') }}" {% if request.endpoint == 'upload_page' %}aria-current="page"{% endif %}>Загрузка данных</a>
-    </nav>
+    <details class="navigation-menu" open>
+      <summary>Разделы</summary>
+      <nav aria-label="Основная навигация">
+        <a class="{% if request.endpoint == 'home' %}active{% endif %}" href="{{ url_for('home') }}" {% if request.endpoint == 'home' %}aria-current="page"{% endif %}>Главная</a>
+        <a class="attention-status {{ attention_zone_class }}{% if request.endpoint == 'attention_page' %} active{% endif %}" href="{{ url_for('attention_page') }}" {% if request.endpoint == 'attention_page' %}aria-current="page"{% endif %}>Обрати внимание</a>
+        <a class="{% if request.endpoint == 'sensor_page' %}active{% endif %}" href="{{ url_for('sensor_page') }}" {% if request.endpoint == 'sensor_page' %}aria-current="page"{% endif %}>Датчик подробно</a>
+        <a class="{% if request.endpoint == 'time_page' %}active{% endif %}" href="{{ url_for('time_page') }}" {% if request.endpoint == 'time_page' %}aria-current="page"{% endif %}>Когда и где</a>
+        <a class="{% if request.endpoint == 'risk_page' %}active{% endif %}" href="{{ url_for('risk_page') }}" {% if request.endpoint == 'risk_page' %}aria-current="page"{% endif %}>Оценка модели</a>
+        <a class="{% if request.endpoint == 'testing_page' %}active{% endif %}" href="{{ url_for('testing_page') }}" {% if request.endpoint == 'testing_page' %}aria-current="page"{% endif %}>Тестирование</a>
+        <a class="{% if request.endpoint == 'upload_page' %}active{% endif %}" href="{{ url_for('upload_page') }}" {% if request.endpoint == 'upload_page' %}aria-current="page"{% endif %}>Загрузка данных</a>
+      </nav>
+    </details>
     {% if active_period %}<p class="side-note">Период анализа: {{ active_period[0] }} — {{ active_period[1] }}</p>{% endif %}
   </aside>
+  <script>
+    (() => {
+      const menu = document.querySelector(".navigation-menu");
+      const mobileLayout = window.matchMedia("(max-width: 900px)");
+      const syncNavigation = (event) => {
+        menu.open = !event.matches;
+      };
+
+      syncNavigation(mobileLayout);
+      if (mobileLayout.addEventListener) {
+        mobileLayout.addEventListener("change", syncNavigation);
+      } else {
+        mobileLayout.addListener(syncNavigation);
+      }
+    })();
+  </script>
   <main id="main-content" tabindex="-1">
     {% if database_enabled %}
       <div id="database-update-notice" class="notice warning" role="status" aria-live="polite" hidden></div>
@@ -35,6 +53,199 @@
     {% endif %}
     {% block content %}{% endblock %}
   </main>
+  <script>
+    (() => {
+      const mobileLayout = window.matchMedia("(max-width: 540px)");
+      const originalLayouts = new WeakMap();
+      const collapsedLegends = new WeakMap();
+
+      function getOriginalLayout(plot) {
+        const layout = plot._fullLayout;
+        const input = plot.layout || {};
+        return {
+          height: input.height || layout.height,
+          hasFixedHeight: Number.isFinite(input.height),
+          margin: { ...layout.margin },
+          fontSize: layout.font.size,
+          titleText: input.title?.text || "",
+          titleFontSize: layout.title.font.size,
+          xAxis: {
+            title: input.xaxis?.title?.text || "",
+            tickFontSize: layout.xaxis.tickfont.size,
+            tickAngle: layout.xaxis.tickangle,
+            type: layout.xaxis.type,
+          },
+          yAxis: {
+            title: input.yaxis?.title?.text || "",
+            tickFontSize: layout.yaxis.tickfont.size,
+          },
+          legend: layout.legend
+            ? {
+                show: layout.showlegend,
+                orientation: layout.legend.orientation,
+                x: layout.legend.x,
+                y: layout.legend.y,
+                xanchor: layout.legend.xanchor,
+                yanchor: layout.legend.yanchor,
+                fontSize: layout.legend.font.size,
+              }
+            : null,
+          annotations: layout.annotations.map((annotation) => ({
+            visible: annotation.visible !== false,
+          })),
+        };
+      }
+
+      function getLegendItems(plot) {
+        return plot._fullData
+          .map((trace, index) => ({ trace, source: plot.data[index] }))
+          .filter(({ trace, source }) =>
+            trace.showlegend !== false && source.showlegend !== false && trace.name
+          );
+      }
+
+      function setCollapsedLegend(plot, items, enabled) {
+        const existing = collapsedLegends.get(plot);
+        if (!enabled) {
+          existing?.remove();
+          collapsedLegends.delete(plot);
+          return;
+        }
+        if (existing) return;
+
+        const details = document.createElement("details");
+        details.className = "mobile-chart-legend";
+        const summary = document.createElement("summary");
+        summary.textContent = `Легенда графика (${items.length})`;
+        const list = document.createElement("ul");
+
+        items.forEach(({ trace, source }, index) => {
+          const item = document.createElement("li");
+          const swatch = document.createElement("span");
+          const lineColor = trace.line?.color;
+          const markerColor = Array.isArray(trace.marker?.color)
+            ? trace.marker.color[0]
+            : trace.marker?.color;
+          const color = lineColor || markerColor || "currentColor";
+          const isLine = (source.mode || trace.mode || "").includes("lines");
+          swatch.className = isLine
+            ? "chart-legend-swatch chart-legend-line"
+            : "chart-legend-swatch";
+          if (isLine) {
+            swatch.style.borderTopColor = color;
+            swatch.style.borderTopStyle = trace.line?.dash === "dash" ? "dashed" : "solid";
+          } else {
+            swatch.style.backgroundColor = color;
+          }
+          const label = document.createElement("span");
+          label.textContent = trace.name || `Ряд ${index + 1}`;
+          item.append(swatch, label);
+          list.append(item);
+        });
+
+        details.append(summary, list);
+        plot.parentElement.insertBefore(details, plot);
+        collapsedLegends.set(plot, details);
+      }
+
+      function applyChartLayout() {
+        document.querySelectorAll(".chart .js-plotly-plot").forEach((plot) => {
+          if (!plot._fullLayout || !window.Plotly) return;
+          if (!originalLayouts.has(plot)) {
+            originalLayouts.set(plot, getOriginalLayout(plot));
+          }
+
+          const original = originalLayouts.get(plot);
+          const legendItems = original.legend ? getLegendItems(plot) : [];
+          const collapseLegend = mobileLayout.matches
+            && original.legend?.show
+            && legendItems.length > 2;
+          setCollapsedLegend(plot, legendItems, collapseLegend);
+          const changes = mobileLayout.matches
+            ? {
+              width: null,
+              autosize: true,
+                "margin.l": 52,
+                "margin.r": 12,
+                "margin.t": 48,
+                "margin.b": 68,
+                "font.size": 11,
+                "title.text": "",
+                "title.font.size": 14,
+                "xaxis.title.text": "",
+                "xaxis.tickfont.size": 11,
+                "yaxis.title.text": "",
+                "yaxis.tickfont.size": 11,
+              }
+            : {
+                width: null,
+                autosize: true,
+                "margin.l": original.margin.l,
+                "margin.r": original.margin.r,
+                "margin.t": original.margin.t,
+                "margin.b": original.margin.b,
+                "font.size": original.fontSize,
+                "title.text": original.titleText,
+                "title.font.size": original.titleFontSize,
+                "xaxis.title.text": original.xAxis.title,
+                "xaxis.tickfont.size": original.xAxis.tickFontSize,
+                "xaxis.tickangle": original.xAxis.tickAngle,
+                "yaxis.title.text": original.yAxis.title,
+                "yaxis.tickfont.size": original.yAxis.tickFontSize,
+              };
+
+          if (original.legend) {
+            Object.assign(
+              changes,
+              mobileLayout.matches
+                ? {
+                    showlegend: original.legend.show
+                      && !collapseLegend
+                      && legendItems.length > 1,
+                    "legend.orientation": "h",
+                    "legend.x": 0,
+                    "legend.y": 1.02,
+                    "legend.xanchor": "left",
+                    "legend.yanchor": "bottom",
+                    "legend.font.size": 10,
+                  }
+                : {
+                    showlegend: original.legend.show,
+                    "legend.orientation": original.legend.orientation,
+                    "legend.x": original.legend.x,
+                    "legend.y": original.legend.y,
+                    "legend.xanchor": original.legend.xanchor,
+                    "legend.yanchor": original.legend.yanchor,
+                    "legend.font.size": original.legend.fontSize,
+                  },
+            );
+          }
+
+          if (mobileLayout.matches) {
+            if (!original.hasFixedHeight) changes.height = 360;
+            if (original.xAxis.type === "date") changes["xaxis.tickangle"] = 0;
+            original.annotations.forEach((_, index) => {
+              changes[`annotations[${index}].visible`] = false;
+            });
+          } else {
+            if (!original.hasFixedHeight) changes.height = original.height;
+            original.annotations.forEach((annotation, index) => {
+              changes[`annotations[${index}].visible`] = annotation.visible;
+            });
+          }
+
+          window.Plotly.relayout(plot, changes);
+        });
+      }
+
+      window.addEventListener("load", applyChartLayout, { once: true });
+      if (mobileLayout.addEventListener) {
+        mobileLayout.addEventListener("change", applyChartLayout);
+      } else {
+        mobileLayout.addListener(applyChartLayout);
+      }
+    })();
+  </script>
   {% if database_enabled %}
   <script>
     (() => {
