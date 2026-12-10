@@ -1,4 +1,4 @@
-"""SQLite storage for the quality-control dataset."""
+"""Хранение набора данных контроля качества в SQLite."""
 
 import os
 import sqlite3
@@ -13,14 +13,14 @@ TABLE_NAME = "products"
 
 
 def database_path(path=None):
-    """Return the configured SQLite database path."""
+    """Возвращает настроенный путь к базе данных SQLite."""
     if path is not None:
         return Path(path)
     return Path(os.getenv("DATABASE_PATH", ROOT / "data" / "quality.sqlite3"))
 
 
 def database_available(path=None):
-    """Report whether a SQLite file with the expected table is present."""
+    """Проверяет наличие файла SQLite с ожидаемой таблицей."""
     target = database_path(path)
     if not target.is_file():
         return False
@@ -63,8 +63,8 @@ def _ensure_schema(connection, sensor_columns):
     ]
     if actual_columns != expected_columns:
         raise RuntimeError(
-            f"Table {TABLE_NAME!r} exists with an unexpected schema; "
-            "dataset import was stopped without changing its rows."
+            f"Таблица {TABLE_NAME!r} имеет неожиданную структуру; "
+            "импорт остановлен, существующие строки не изменены."
         )
 
 
@@ -112,7 +112,7 @@ def _insert_rows(connection, sensors, labels, times, source_row_start):
 
 
 def import_dataset(features_path, labels_path, database_file=None):
-    """Atomically replace all database rows with a dataset from source files."""
+    """Атомарно заменяет все строки базы данными из исходных файлов."""
     sensors, labels, times = _read_input_files(features_path, labels_path)
     target = database_path(database_file)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -127,9 +127,9 @@ def import_dataset(features_path, labels_path, database_file=None):
 
 
 def append_dataset(features_path, labels_path, source_row_start, database_file=None):
-    """Append rows using reserved source-row IDs without replacing existing data."""
+    """Добавляет строки с зарезервированными номерами, не заменяя текущие данные."""
     if source_row_start < 1:
-        raise ValueError("source_row_start must be a positive integer.")
+        raise ValueError("Номер source_row_start должен быть положительным целым числом.")
     sensors, labels, times = _read_input_files(features_path, labels_path)
     target = database_path(database_file)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -144,7 +144,7 @@ def append_dataset(features_path, labels_path, source_row_start, database_file=N
         ).fetchone()[0]
         if occupied:
             raise RuntimeError(
-                "Reserved source_row range is already in use; no rows were added."
+                "Зарезервированный диапазон source_row уже занят; строки не добавлены."
             )
         result = _insert_rows(connection, sensors, labels, times, source_row_start)
 
@@ -152,10 +152,10 @@ def append_dataset(features_path, labels_path, source_row_start, database_file=N
 
 
 def load_dataset(database_file=None):
-    """Read the dataset in chronological order for the Flask dashboard."""
+    """Загружает набор данных в хронологическом порядке для панели Flask."""
     target = database_path(database_file)
     if not target.is_file():
-        raise RuntimeError(f"SQLite database not found: {target}")
+        raise RuntimeError(f"Файл базы данных SQLite не найден: {target}")
 
     with sqlite3.connect(target, timeout=10) as connection:
         connection.execute("PRAGMA busy_timeout = 10000")
@@ -165,13 +165,13 @@ def load_dataset(database_file=None):
             )
         ]
         if not actual_columns:
-            raise RuntimeError(f"Table {TABLE_NAME!r} does not exist in {target}.")
+            raise RuntimeError(f"В файле {target} отсутствует таблица {TABLE_NAME!r}.")
         sensor_columns = [
             name for name in actual_columns
             if name not in {"source_row", "datetime", "label"}
         ]
         if not sensor_columns:
-            raise RuntimeError(f"Table {TABLE_NAME!r} has no sensor columns.")
+            raise RuntimeError(f"В таблице {TABLE_NAME!r} нет столбцов датчиков.")
         selected_columns = ["source_row", "datetime", "label", *sensor_columns]
         rows = connection.execute(
             f"SELECT {', '.join(map(_quoted, selected_columns))} "
@@ -179,7 +179,7 @@ def load_dataset(database_file=None):
         ).fetchall()
 
     if not rows:
-        raise RuntimeError(f"Table {TABLE_NAME!r} contains no dataset rows.")
+        raise RuntimeError(f"В таблице {TABLE_NAME!r} нет строк набора данных.")
     labels = pd.DataFrame({
         "label": [row[2] for row in rows],
         "datetime": pd.to_datetime([row[1] for row in rows]),
@@ -189,10 +189,10 @@ def load_dataset(database_file=None):
 
 
 def get_dataset_status(database_file=None):
-    """Return a compact marker that changes when rows are added to the dataset."""
+    """Возвращает краткую сводку, меняющуюся при добавлении строк."""
     target = database_path(database_file)
     if not target.is_file():
-        raise RuntimeError(f"SQLite database not found: {target}")
+        raise RuntimeError(f"Файл базы данных SQLite не найден: {target}")
 
     with sqlite3.connect(target, timeout=5) as connection:
         connection.execute("PRAGMA busy_timeout = 5000")
