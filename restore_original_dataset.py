@@ -1,4 +1,3 @@
-"""Restore the original local dataset to the SQLite database."""
 
 from pathlib import Path
 

@@ -1,4 +1,3 @@
-"""Append the fictional test dataset to the local SQLite database."""
 
 from dotenv import load_dotenv
 

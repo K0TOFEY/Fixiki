@@ -1,5 +1,3 @@
-"""Generate a reproducible, entirely fictional quality-control dataset."""
-
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -19,7 +17,7 @@ MODEL_SENSOR_INDICES = [59, 103, 247, 519, 477, 205, 129, 33, 341, 21]
 
 
 def generate_dataset(output_folder=OUTPUT_FOLDER):
-    """Write fake sensor readings and labels using the project's input formats."""
+    """Создаёт синтетические показания датчиков и метки в форматах проекта."""
     output_folder = Path(output_folder)
     output_folder.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(RANDOM_SEED)
