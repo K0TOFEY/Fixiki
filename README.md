@@ -39,6 +39,13 @@ python dashboard.py
 DATABASE_PATH=/path/to/quality.sqlite3 python dashboard.py
 ```
 
+## Документация
+
+- [Установка и запуск](docs/installation.md)
+- [Краткая инструкция](docs/quick-start.md)
+- [Руководство пользователя](docs/user-guide.md)
+- [Руководство администратора](docs/admin-guide.md)
+
 Для синтетической проверки используйте:
 
 ```bash
