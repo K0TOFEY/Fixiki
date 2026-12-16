@@ -518,6 +518,59 @@ def manual_check(data):
     return pd.DataFrame(rows, columns=["Датчик", "Значение", "Статус", "Отклонение, σ", "Доля брака", "Изделий в истории"])
 
 
+def predict_uploaded_features(data):
+    """Предсказывает классы изделий из файла features.data."""
+    risk = data["model"]
+    if not risk["available"]:
+        return {"error": risk["reason"]}
+
+    uploaded_file = request.files.get("model_features_file")
+    if uploaded_file is None or not uploaded_file.filename:
+        return {"error": "Выберите файл показаний датчиков."}
+    try:
+        contents = uploaded_file.stream.read().decode("utf-8")
+    except UnicodeDecodeError:
+        return {"error": "Файл датчиков должен быть в кодировке UTF-8."}
+
+    sensors = functions.read_features_text(contents)
+    if sensors.empty or not sensors.shape[1]:
+        return {"error": "В файле нет строк с показаниями датчиков."}
+
+    expected_count = data["sensors"].shape[1]
+    if sensors.shape[1] != expected_count:
+        return {
+            "error": (
+                f"Число столбцов в файле ({sensors.shape[1]}) не совпадает "
+                f"с историческим набором ({expected_count})."
+            )
+        }
+
+    values = sensors[risk["sensors"]].to_numpy(dtype=float)
+    invalid = np.argwhere(~np.isfinite(values))
+    if len(invalid):
+        row_index, sensor_index = invalid[0]
+        name = risk["sensors"][sensor_index]
+        return {
+            "error": (
+                f"В строке {row_index + 1} нет конечного числового значения "
+                f"датчика {name}."
+            )
+        }
+
+    elevated, high = risk["risk_thresholds"]
+    predictions = functions.predict_logistic_items(
+        sensors, risk["sensors"], risk["fitted"], risk["threshold"], elevated, high
+    )
+    predictions.insert(0, "Номер строки", np.arange(1, len(predictions) + 1))
+    defect_count = int((predictions["Предсказание"] == "Брак").sum())
+    return {
+        "total": len(predictions),
+        "defects": defect_count,
+        "good": len(predictions) - defect_count,
+        "results": table_html(predictions.reset_index(drop=True)),
+    }
+
+
 def selected_index(value, default, total):
     """Проверяет номер изделия и сообщает, если его пришлось заменить."""
     try:
@@ -584,6 +637,7 @@ def upload_page():
     data = current_data()
     manual = ""
     manual_submitted = False
+    file_prediction = None
     if request.method == "POST":
         if request.form.get("mode") == "reload_database":
             try:
@@ -614,6 +668,20 @@ def upload_page():
                 message = "Сначала загрузите данные, чтобы сравнить показания с историей."
             return render_template(
                 "upload.html", message=message, data=data, manual=manual,
+                file_prediction=file_prediction,
+                manual_submitted=manual_submitted,
+                password_required=bool(os.getenv("UPLOAD_PASSWORD")),
+            )
+        if request.form.get("mode") == "model_file_prediction":
+            if data:
+                file_prediction = predict_uploaded_features(data)
+            else:
+                file_prediction = {
+                    "error": "Сначала загрузите размеченную историю для обучения модели."
+                }
+            return render_template(
+                "upload.html", message=message, data=data, manual=manual,
+                file_prediction=file_prediction,
                 manual_submitted=manual_submitted,
                 password_required=bool(os.getenv("UPLOAD_PASSWORD")),
             )
@@ -623,6 +691,7 @@ def upload_page():
             message = "Не удалось прочитать данные: " + str(error)
         return redirect(url_for("upload_page", message=message))
     return render_template("upload.html", message=message, data=data, manual=manual,
+                           file_prediction=file_prediction,
                            manual_submitted=manual_submitted,
                            password_required=bool(os.getenv("UPLOAD_PASSWORD")))
 

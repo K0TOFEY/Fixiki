@@ -81,13 +81,18 @@ def load_inputs(features_path=None, labels_path=None, csv_path=None):
     return sensors.iloc[order].reset_index(drop=True), labels.iloc[order].reset_index(drop=True)
 
 
-def read_features(path):
-    """Читает датчики из файла без заголовка; пустые значения остаются NaN."""
-    with open(path, encoding="utf-8") as source:
-        rows = [line.split() for line in source.read().splitlines()]
+def read_features_text(contents):
+    """Читает значения датчиков из текста без заголовка."""
+    rows = [line.split() for line in contents.splitlines()]
     frame = pd.DataFrame(rows).apply(pd.to_numeric, errors="coerce")
     frame.columns = ["sensor_" + str(index).zfill(3) for index in range(frame.shape[1])]
     return frame
+
+
+def read_features(path):
+    """Читает датчики из файла без заголовка; пустые значения остаются NaN."""
+    with open(path, encoding="utf-8") as source:
+        return read_features_text(source.read())
 
 
 def read_labels(path):
@@ -331,6 +336,19 @@ def score_logistic(sensors, names, fitted):
     return scores, contributions
 
 
+def predict_logistic_items(sensors, names, fitted, threshold, elevated, high):
+    """Классифицирует новые строки показаний по обученной модели."""
+    scores, _ = score_logistic(sensors, names, fitted)
+    levels = [
+        "Высокий" if score > high else "Повышенный" if score > elevated else "Обычный"
+        for score in scores
+    ]
+    return pd.DataFrame({
+        "Предсказание": np.where(scores >= threshold, "Брак", "Годное"),
+        "Уровень риска": levels,
+    }, index=sensors.index)
+
+
 def wilson_interval(defects, count):
     """Возвращает 95% интервал Уилсона для исторической доли брака."""
     if count == 0:
@@ -556,7 +574,9 @@ def make_model(clean, bad, split, names=None):
         rows.append([level, float(group.mean()) if len(group) else np.nan, len(group), low, top])
     summary = pd.DataFrame(rows, columns=["Уровень риска", "Доля брака", "Изделий", "Нижняя 95%", "Верхняя 95%"])
     rolling, rolling_interval, rolling_count = rolling_auc(clean, bad, names, split)
-    return {"available": True, "sensors": names,
+    return {"available": True, "sensors": names, "fitted": fitted,
+            "threshold": float(threshold),
+            "risk_thresholds": (float(elevated), float(high)),
             "scores": scores, "contributions": contributions,
             "levels": levels, "summary": summary, "metrics": metrics,
             "threshold_selection": threshold_selection, "fit_end": fit_end,

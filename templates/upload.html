@@ -24,8 +24,8 @@
 {% endif %}
 {% if data %}
 <section class="card">
-  <h2>Ввести показания датчиков вручную</h2>
-  <p>Введите значения в исходном масштабе датчиков. Ручная проверка сравнит их с историческими границами, но не изменит загруженный набор данных.</p>
+  <h2>Проверить показания вручную по границам датчиков</h2>
+  <p>Введите значения в исходном масштабе датчиков. Проверка сравнит их с историческими границами, но не изменит загруженный набор данных.</p>
   <form method="post">
     <input type="hidden" name="mode" value="manual">
     <div class="form-grid">
@@ -38,8 +38,35 @@
   {% if manual %}<h3>Исторический контекст введённых значений</h3>{{ manual|safe }}
   {% elif manual_submitted %}<p class="status warning">Введите показание хотя бы одного датчика.</p>{% endif %}
 </section>
+{% if data["model"]["available"] %}
+<section class="card">
+  <h2>Прогноз изделий из файла features.data</h2>
+  <p>Загрузите файл без заголовка: каждая строка — отдельное изделие, столбцы датчиков разделены пробелами. Число столбцов должно совпадать с историческим набором ({{ data["sensors"].shape[1] }}). Файл не должен содержать метки; он не изменяет загруженные данные.</p>
+  <form method="post" enctype="multipart/form-data">
+    <input type="hidden" name="mode" value="model_file_prediction">
+    <label>Файл новых показаний
+      <input type="file" name="model_features_file" accept=".data" required>
+    </label>
+    <button type="submit">Оценить изделия</button>
+  </form>
+  {% if file_prediction %}
+    {% if file_prediction.error %}
+    <p class="status warning">{{ file_prediction.error }}</p>
+    {% else %}
+    <p>Обработано изделий: {{ file_prediction.total }}. Предсказано годных: {{ file_prediction.good }}, брака: {{ file_prediction.defects }}.</p>
+    <p class="caption">Уровень риска относительный, не является вероятностью брака. Предсказание — подсказка для проверки, а не окончательное решение.</p>
+    {{ file_prediction.results|safe }}
+    {% endif %}
+  {% endif %}
+</section>
 {% else %}
-<section class="card"><h2>Ввести показания датчиков вручную</h2>
+<section class="card">
+  <h2>Прогноз для нового изделия по модели недоступен</h2>
+  <p class="status warning">{{ data["model"]["reason"] }}</p>
+</section>
+{% endif %}
+{% else %}
+<section class="card"><h2>Проверить показания датчиков</h2>
   <p class="caption">Сначала загрузите набор данных: для ручной проверки нужны исторические границы датчиков.</p>
 </section>
 {% endif %}
