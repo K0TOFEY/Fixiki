@@ -280,7 +280,7 @@ def _feature_validation_metrics(clean, bad, names, train_end, validation_start):
 
 
 def model_sensors(clean, bad, train_end):
-    """Select ranked features, falling back when they lose on an internal time split."""
+    """Выбирает ранжированные признаки с резервным вариантом, если они проигрывают на внутреннем временном разбиении."""
     validation_start = int(train_end * (1 - MODEL_FEATURE_VALIDATION_SHARE))
     validation_bad = bad[validation_start:train_end]
     if (
